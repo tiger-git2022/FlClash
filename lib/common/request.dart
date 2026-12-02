@@ -8,7 +8,6 @@ import 'package:dio/io.dart';
 import 'package:fl_clash/common/common.dart';
 import 'package:fl_clash/common/release_asset.dart';
 import 'package:fl_clash/enum/enum.dart';
-import 'package:fl_clash/plugins/app.dart';
 import 'package:fl_clash/state.dart';
 import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:path/path.dart' show join;
@@ -167,24 +166,18 @@ class Request {
     }
     final path = join(directory, name);
     final uri = releaseAssetUri(tag, name);
-    await _releaseFile(name, () async {
-      if (app case final android?) {
-        await android.downloadFile(
-          uri,
-          path,
-          title: name,
-          onReceiveProgress: onReceiveProgress ?? (_, _) {},
-          cancelToken: cancelToken ?? CancelToken(),
-        );
-      } else {
-        await releaseDio.downloadUri(
-          uri,
-          path,
-          onReceiveProgress: onReceiveProgress,
-          cancelToken: cancelToken,
-        );
-      }
-    });
+    // Download via releaseDio on all platforms (including Android) instead of
+    // Android's DownloadManager, which delegates to JobScheduler and stalls at
+    // 0 B/s when the device hits thermal throttling (e.g. wireless charging).
+    await _releaseFile(
+      name,
+      () => releaseDio.downloadUri(
+        uri,
+        path,
+        onReceiveProgress: onReceiveProgress,
+        cancelToken: cancelToken,
+      ),
+    );
     if (await fileSha256(path) != expected) {
       throw ReleaseNotVerifiedException(name);
     }
