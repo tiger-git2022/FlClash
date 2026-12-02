@@ -506,6 +506,7 @@ class TrafficMonitorService extends ChangeNotifier {
 
   Timer? _saveTimer;
   Timer? _syncTimer;
+  String? _lastSyncedSignature;
 
   static const _kDeviceName = 'tm_device_name';
   static const _kGistId = 'tm_gist_id';
@@ -535,9 +536,9 @@ class TrafficMonitorService extends ChangeNotifier {
           unawaited(_saveToDisk());
         }
       });
-      _syncTimer = Timer.periodic(const Duration(minutes: 5), (_) {
+      _syncTimer = Timer.periodic(const Duration(minutes: 30), (_) {
         if (gistId.isNotEmpty && gistToken.isNotEmpty) {
-          unawaited(syncToGist());
+          unawaited(syncToGist(force: false));
         }
       });
     } catch (_) {}
@@ -838,20 +839,38 @@ class TrafficMonitorService extends ChangeNotifier {
     } catch (_) {}
   }
 
-  Future<bool> syncToGist() async {
+  Future<bool> syncToGist({bool force = true}) async {
     if (gistId.isEmpty || gistToken.isEmpty) {
       lastSyncStatus = '请先填写 Gist ID 和 GitHub Token';
       notifyListeners();
       return false;
     }
     if (isSyncing) return false;
+
+    final payload = buildSyncPayload();
+    final at = payload['allTime'] as Map<String, dynamic>?;
+    final sig = at == null
+        ? ''
+        : '${at['pu']}|${at['pd']}|${at['du']}|${at['dd']}|${_daily.length}';
+    if (!force && sig.isNotEmpty && sig == _lastSyncedSignature) {
+      return true;
+    }
+
     isSyncing = true;
     lastSyncStatus = '正在同步...';
     notifyListeners();
 
     try {
       await _saveToDisk();
-      final payload = buildSyncPayload();
+      final rawJson = jsonEncode(payload);
+      final compressed = base64Encode(gzip.encode(utf8.encode(rawJson)));
+      final wrappedContent = jsonEncode({
+        'version': 2,
+        'encoding': 'gzip+base64',
+        'device': deviceName,
+        'updatedAt': payload['updatedAt'],
+        'data': compressed,
+      });
       final fileName = 'device-$deviceName.json';
       final dio = Dio(
         BaseOptions(
@@ -860,6 +879,7 @@ class TrafficMonitorService extends ChangeNotifier {
           headers: {
             'Authorization': 'Bearer $gistToken',
             'Accept': 'application/vnd.github+json',
+            'Accept-Encoding': 'gzip',
           },
         ),
       );
@@ -867,10 +887,13 @@ class TrafficMonitorService extends ChangeNotifier {
         'https://api.github.com/gists/$gistId',
         data: {
           'files': {
-            fileName: {'content': jsonEncode(payload)},
+            fileName: {'content': wrappedContent},
           },
         },
       );
+      if (sig.isNotEmpty) {
+        _lastSyncedSignature = sig;
+      }
       lastSyncAt = DateTime.now();
       final t = lastSyncAt!;
       lastSyncStatus =
