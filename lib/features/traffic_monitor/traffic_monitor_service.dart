@@ -512,15 +512,41 @@ class TrafficMonitorService extends ChangeNotifier {
   static const _kGistId = 'tm_gist_id';
   static const _kGistToken = 'tm_gist_token';
 
+  static const _defaultDeviceName = String.fromEnvironment(
+    'TRAFFIC_DEFAULT_DEVICE',
+  );
+  static const _defaultGistId = String.fromEnvironment('TRAFFIC_GIST_ID');
+  static const _defaultGistToken = String.fromEnvironment('TRAFFIC_GIST_TOKEN');
+
   Future<void> init() async {
     if (_initialized) return;
     _initialized = true;
     try {
       final prefs = await SharedPreferences.getInstance();
-      deviceName = (prefs.getString(_kDeviceName) ?? '').trim();
-      if (deviceName.isEmpty) deviceName = 'PHONE';
+      final savedDevice = (prefs.getString(_kDeviceName) ?? '').trim();
+      if (savedDevice.isNotEmpty) {
+        deviceName = savedDevice;
+      } else if (_defaultDeviceName.trim().isNotEmpty) {
+        deviceName = _defaultDeviceName.trim();
+        await prefs.setString(_kDeviceName, deviceName);
+      } else {
+        deviceName = 'PHONE';
+      }
+
+      final hasSavedGist =
+          prefs.containsKey(_kGistId) || prefs.containsKey(_kGistToken);
       gistId = (prefs.getString(_kGistId) ?? '').trim();
       gistToken = (prefs.getString(_kGistToken) ?? '').trim();
+      var seededDefaultSync = false;
+      if (!hasSavedGist &&
+          _defaultGistId.trim().isNotEmpty &&
+          _defaultGistToken.trim().isNotEmpty) {
+        gistId = _defaultGistId.trim();
+        gistToken = _defaultGistToken.trim();
+        await prefs.setString(_kGistId, gistId);
+        await prefs.setString(_kGistToken, gistToken);
+        seededDefaultSync = true;
+      }
       if (gistId.isNotEmpty && gistToken.isNotEmpty) {
         lastSyncStatus = '等待首次同步';
       }
@@ -541,6 +567,13 @@ class TrafficMonitorService extends ChangeNotifier {
           unawaited(syncToGist(force: false));
         }
       });
+      if (seededDefaultSync) {
+        Timer(const Duration(seconds: 15), () {
+          if (gistId.isNotEmpty && gistToken.isNotEmpty) {
+            unawaited(syncToGist(force: true));
+          }
+        });
+      }
     } catch (_) {}
   }
 

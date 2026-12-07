@@ -1,0 +1,156 @@
+name: Build Private Prefilled Sync APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      default_device_name:
+        description: '默认设备名（首次启动自动写入本地配置，可随时在应用内修改）'
+        required: false
+        default: 'Friend-Phone'
+        type: string
+      arch:
+        description: 'Android ABI 架构'
+        required: false
+        default: 'arm64'
+        type: choice
+        options:
+          - arm64
+          - universal
+
+permissions:
+  contents: read
+
+concurrency:
+  group: private-prefilled-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FLUTTER_VERSION: '3.50.0'
+  GO_VERSION: '1.27.1'
+  NDK_VERSION: r28c
+
+jobs:
+  build-prefilled-android:
+    name: Build Private Prefilled Android APK (Artifact Only)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Verify Sync Secrets
+        env:
+          TRAFFIC_GIST_ID: ${{ secrets.TRAFFIC_GIST_ID }}
+          TRAFFIC_GIST_TOKEN: ${{ secrets.TRAFFIC_GIST_TOKEN }}
+        run: |
+          if [ -z "$TRAFFIC_GIST_ID" ] || [ -z "$TRAFFIC_GIST_TOKEN" ]; then
+            echo "::error::Missing TRAFFIC_GIST_ID or TRAFFIC_GIST_TOKEN repository secrets."
+            exit 1
+          fi
+
+      - name: Setup Android Signing (optional)
+        env:
+          KEYSTORE: ${{ secrets.KEYSTORE }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE" ]; then
+            echo "$KEYSTORE" | base64 --decode > android/app/keystore.jks
+            {
+              echo "keyAlias=$KEY_ALIAS"
+              echo "storePassword=$STORE_PASSWORD"
+              echo "keyPassword=$KEY_PASSWORD"
+            } >> android/local.properties
+          fi
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+          cache-dependency-path: core/go.sum
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Setup NDK
+        uses: nttld/setup-ndk@v1
+        id: build-ndk
+        with:
+          ndk-version: ${{ env.NDK_VERSION }}
+          add-to-path: true
+          link-to-sdk: true
+
+      - name: Get Flutter Dependencies
+        run: |
+          flutter --version
+          flutter pub get
+
+      - name: Analyze Traffic Monitor Code
+        run: flutter analyze --no-fatal-infos lib/features/traffic_monitor lib/manager/core_manager.dart lib/views/tools.dart
+
+      - name: Fetch CA Certificates
+        env:
+          CA_BUNDLE: cacert-2026-09-25.pem
+          CA_BUNDLE_SHA256: a41b5d356aea97a529fe27e0f7316d2f9d946d75927476cf9cf1b90637d00505
+        run: |
+          bundle=core/Clash.Meta/component/ca/ca-certificates.crt
+          curl -fsSL --retry 3 -o "$bundle" "https://curl.se/ca/$CA_BUNDLE"
+          echo "$CA_BUNDLE_SHA256  $bundle" | sha256sum -c -
+
+      - name: Match Latest Public Release Version
+        id: ver
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          base="$(sed -n 's/^version: *\([0-9]*\.[0-9]*\.[0-9]*\).*/\1/p' pubspec.yaml)"
+          committed="$(sed -n 's/^version: .*+\([0-9]*\)$/\1/p' pubspec.yaml)"
+          latest_tag="$(gh release list --limit 20 --json tagName --jq '.[].tagName' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)"
+          if [ -n "$latest_tag" ]; then
+            semver="${latest_tag#v}"
+          else
+            semver="$base"
+          fi
+          build="$(date -u +%Y%m%d%H)"
+          if ((build <= ${committed:-0})); then
+            build=$((committed + 1))
+          fi
+          sed -i "s/^version: .*/version: ${semver}+${build}/" pubspec.yaml
+          echo "version=${semver}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${semver}" >> "$GITHUB_OUTPUT"
+          echo "Building private prefilled APK matching v${semver} (versionCode ${build})"
+
+      - name: Build Prefilled Android APK
+        env:
+          ANDROID_NDK_HOME: ${{ steps.build-ndk.outputs.ndk-path }}
+          TAG: ${{ steps.ver.outputs.tag }}
+          TRAFFIC_GIST_ID: ${{ secrets.TRAFFIC_GIST_ID }}
+          TRAFFIC_GIST_TOKEN: ${{ secrets.TRAFFIC_GIST_TOKEN }}
+          TRAFFIC_DEFAULT_DEVICE: ${{ inputs.default_device_name }}
+          TARGET_ARCH: ${{ inputs.arch }}
+        run: |
+          dart tool/package.dart android --arch "$TARGET_ARCH" --tag "$TAG" --env stable -v
+          rm -f env.json
+
+      - name: Upload Private Artifact Only (Never Publish to Public Release)
+        uses: actions/upload-artifact@v4
+        with:
+          name: FlClash-Prefilled-Sync-Android
+          path: ./dist/*.apk
+          retention-days: 90
+          overwrite: true

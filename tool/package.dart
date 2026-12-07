@@ -160,9 +160,18 @@ List<Step> planBuild(
 }) {
   final steps = <Step>[
     Task('write env.json with APP_ENV=$env', () async {
-      File(
-        context.path('env.json'),
-      ).writeAsStringSync(jsonEncode({'APP_ENV': env}));
+      final defines = <String, String>{'APP_ENV': env};
+      for (final key in const [
+        'TRAFFIC_GIST_ID',
+        'TRAFFIC_GIST_TOKEN',
+        'TRAFFIC_DEFAULT_DEVICE',
+      ]) {
+        final val = (Platform.environment[key] ?? '').trim();
+        if (val.isNotEmpty) {
+          defines[key] = val;
+        }
+      }
+      File(context.path('env.json')).writeAsStringSync(jsonEncode(defines));
     }),
     Task('install the packaging tools ${context.os.name} is missing', () {
       return ensurePackagingTools(context.os, context.arch);
