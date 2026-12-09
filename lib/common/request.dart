@@ -118,19 +118,52 @@ class Request {
   Future<Map<String, dynamic>> latestRelease() async {
     try {
       final response = await dio.get<Map<String, dynamic>>(
+        'https://$updateProxyHost/api/repos/$repository/releases/latest',
+        options: Options(responseType: ResponseType.json),
+      );
+      if (response.data != null) return response.data!;
+    } on DioException catch (error) {
+      commonPrint.log(
+        'latest release proxy API failed: ${compactError(error)}',
+        logLevel: LogLevel.warning,
+      );
+    }
+    try {
+      return await _latestReleaseFromRedirect(
+        'https://$updateProxyHost/github/$repository/releases/latest',
+        headers: const {'X-No-Redirect': '1'},
+      );
+    } on Object catch (error) {
+      commonPrint.log(
+        'latest release proxy redirect failed: ${compactError(error)}',
+        logLevel: LogLevel.warning,
+      );
+    }
+    try {
+      final response = await dio.get<Map<String, dynamic>>(
         'https://api.github.com/repos/$repository/releases/latest',
         options: Options(responseType: ResponseType.json),
       );
-      return response.data!;
+      if (response.data != null) return response.data!;
     } on DioException catch (error) {
       commonPrint.log(
         'latest release API failed: ${compactError(error)}',
         logLevel: LogLevel.warning,
       );
     }
-    final response = await dio.get<void>(
+    return _latestReleaseFromRedirect(
       'https://github.com/$repository/releases/latest',
+    );
+  }
+
+  Future<Map<String, dynamic>> _latestReleaseFromRedirect(
+    String url, {
+    Map<String, Object?>? headers,
+  }) async {
+    final response = await dio.get<void>(
+      url,
       options: Options(
+        headers: headers,
         followRedirects: false,
         validateStatus: (status) => status != null && status < 400,
       ),
@@ -152,36 +185,77 @@ class Request {
     CancelToken? cancelToken,
   }) async {
     final checksums = updateChecksumsName(tag);
-    final sums = await _releaseFile(
-      checksums,
-      () => releaseDio.getUri<String>(
-        releaseAssetUri(tag, checksums),
-        options: Options(responseType: ResponseType.plain),
-        cancelToken: cancelToken,
+    final sums = await _withProxyFallback(
+      proxy: () => _releaseFile(
+        checksums,
+        () => releaseDio.getUri<String>(
+          proxyReleaseAssetUri(tag, checksums),
+          options: Options(responseType: ResponseType.plain),
+          cancelToken: cancelToken,
+        ),
       ),
+      direct: () => _releaseFile(
+        checksums,
+        () => releaseDio.getUri<String>(
+          releaseAssetUri(tag, checksums),
+          options: Options(responseType: ResponseType.plain),
+          cancelToken: cancelToken,
+        ),
+      ),
+      cancelToken: cancelToken,
     );
     final expected = releaseChecksum(sums.data ?? '', name);
     if (expected == null) {
       throw ReleaseFileMissingException(name);
     }
     final path = join(directory, name);
-    final uri = releaseAssetUri(tag, name);
     // Download via releaseDio on all platforms (including Android) instead of
     // Android's DownloadManager, which delegates to JobScheduler and stalls at
     // 0 B/s when the device hits thermal throttling (e.g. wireless charging).
-    await _releaseFile(
-      name,
-      () => releaseDio.downloadUri(
-        uri,
-        path,
-        onReceiveProgress: onReceiveProgress,
-        cancelToken: cancelToken,
+    await _withProxyFallback(
+      proxy: () => _releaseFile(
+        name,
+        () => releaseDio.downloadUri(
+          proxyReleaseAssetUri(tag, name),
+          path,
+          onReceiveProgress: onReceiveProgress,
+          cancelToken: cancelToken,
+        ),
       ),
+      direct: () => _releaseFile(
+        name,
+        () => releaseDio.downloadUri(
+          releaseAssetUri(tag, name),
+          path,
+          onReceiveProgress: onReceiveProgress,
+          cancelToken: cancelToken,
+        ),
+      ),
+      cancelToken: cancelToken,
     );
     if (await fileSha256(path) != expected) {
       throw ReleaseNotVerifiedException(name);
     }
     return path;
+  }
+
+  Future<T> _withProxyFallback<T>({
+    required Future<T> Function() proxy,
+    required Future<T> Function() direct,
+    CancelToken? cancelToken,
+  }) async {
+    try {
+      return await proxy();
+    } on ReleaseFileMissingException {
+      rethrow;
+    } on Object catch (error) {
+      if (cancelToken?.isCancelled == true) rethrow;
+      commonPrint.log(
+        'release proxy failed, falling back to GitHub: ${compactError(error)}',
+        logLevel: LogLevel.warning,
+      );
+      return direct();
+    }
   }
 }
 

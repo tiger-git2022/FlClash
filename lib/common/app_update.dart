@@ -50,8 +50,17 @@ Future<bool> openReleasePage() {
   );
 }
 
+const String updateProxyHost = 'gh.19890704.xyz';
+
 Uri releaseAssetUri(String tag, String name) {
   return Uri.https('github.com', '/$repository/releases/download/$tag/$name');
+}
+
+Uri proxyReleaseAssetUri(String tag, String name) {
+  return Uri.https(
+    updateProxyHost,
+    '/github/$repository/releases/download/$tag/$name',
+  );
 }
 
 Future<String> fileSha256(String path) {
