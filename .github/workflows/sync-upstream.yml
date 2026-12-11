@@ -2,13 +2,17 @@ name: Sync Upstream FlClash
 
 on:
   schedule:
-    # 每天北京时间 10:00 (UTC 02:00) 检查一次官方更新
     - cron: '0 2 * * *'
   workflow_dispatch:
 
 permissions:
   contents: write
   actions: write
+  issues: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
 
 jobs:
   sync:
@@ -19,9 +23,10 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Fetch and Merge Upstream
+      - name: Detect Conflicts and Merge Upstream
         id: merge
         run: |
+          set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git remote add upstream https://github.com/chen08209/FlClash.git
@@ -29,24 +34,126 @@ jobs:
 
           LOCAL_HEAD="$(git rev-parse HEAD)"
           UPSTREAM_HEAD="$(git rev-parse upstream/main)"
+          UPSTREAM_SHORT="${UPSTREAM_HEAD:0:7}"
+          echo "upstream_sha=${UPSTREAM_SHORT}" >> "$GITHUB_OUTPUT"
+
           if git merge-base --is-ancestor "$UPSTREAM_HEAD" "$LOCAL_HEAD"; then
-            echo "Already up to date with upstream/main."
+            echo "Already up to date with upstream/main (${UPSTREAM_SHORT})."
             echo "updated=false" >> "$GITHUB_OUTPUT"
+            echo "conflict=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "### Upstream Sync Status"
+              echo "- Already up to date with \`chen08209/FlClash@main\` (\`${UPSTREAM_SHORT}\`)."
+            } >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
 
-          if git merge --no-edit upstream/main; then
+          AHEAD_COUNT="$(git rev-list --count "${LOCAL_HEAD}..${UPSTREAM_HEAD}")"
+          set +e
+          MERGE_TREE_OUT="$(git merge-tree --write-tree --name-only "$LOCAL_HEAD" "$UPSTREAM_HEAD" 2>&1)"
+          MERGE_TREE_EXIT=$?
+          set -e
+
+          if [ "$MERGE_TREE_EXIT" -eq 0 ]; then
+            git merge --no-edit upstream/main
             git push origin main
-            echo "Merged upstream/main cleanly and pushed."
+            echo "Merged ${AHEAD_COUNT} upstream commit(s) cleanly and pushed."
             echo "updated=true" >> "$GITHUB_OUTPUT"
-          else
-            git merge --abort || true
-            echo "::error::自动合并 chen08209/FlClash 发生代码冲突，请人工解决一次冲突后推送。"
-            exit 1
+            echo "conflict=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "### Upstream Sync Succeeded"
+              echo "- Merged **${AHEAD_COUNT}** commit(s) from \`chen08209/FlClash@main\` up to \`${UPSTREAM_SHORT}\`."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
           fi
+
+          CONFLICT_FILES="$(printf '%s\n' "$MERGE_TREE_OUT" | awk 'NR==1{next} /^$/{exit} {print}')"
+          CONFLICT_DETAILS="$(printf '%s\n' "$MERGE_TREE_OUT" | grep -E '^CONFLICT ' || true)"
+          RECENT_UPSTREAM="$(git log --oneline -n 15 "${LOCAL_HEAD}..${UPSTREAM_HEAD}")"
+          CONFLICT_INLINE="$(printf '%s\n' "$CONFLICT_FILES" | paste -sd ', ' -)"
+
+          cat > /tmp/upstream-conflict-report.md <<EOF
+          检测到上游 \`chen08209/FlClash@main\`（最新 \`${UPSTREAM_SHORT}\`，领先 ${AHEAD_COUNT} 个提交）与当前分支存在合并冲突，自动同步已暂停。
+
+          ### 冲突文件
+          \`\`\`text
+          ${CONFLICT_FILES}
+          \`\`\`
+
+          ### 冲突详情
+          \`\`\`text
+          ${CONFLICT_DETAILS}
+          \`\`\`
+
+          ### 上游待合入提交（最近 15 条）
+          \`\`\`text
+          ${RECENT_UPSTREAM}
+          \`\`\`
+
+          ### 本地解决命令
+          \`\`\`bash
+          git fetch upstream main
+          git merge upstream/main
+          # 解决上述冲突文件后：
+          git add .
+          git commit -m "Merge upstream/main into main"
+          git push origin main
+          \`\`\`
+
+          - 检测运行：${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+          - 最新上游提交：\`${UPSTREAM_SHORT}\`
+          EOF
+
+          cat /tmp/upstream-conflict-report.md >> "$GITHUB_STEP_SUMMARY"
+          echo "updated=false" >> "$GITHUB_OUTPUT"
+          echo "conflict=true" >> "$GITHUB_OUTPUT"
+          echo "conflict_files=${CONFLICT_INLINE}" >> "$GITHUB_OUTPUT"
+
+      - name: Report Upstream Conflict Issue
+        if: steps.merge.outputs.conflict == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_SHA: ${{ steps.merge.outputs.upstream_sha }}
+          CONFLICT_FILES: ${{ steps.merge.outputs.conflict_files }}
+        run: |
+          set -euo pipefail
+          gh label create upstream-conflict --color D93F0B --description "Upstream sync merge conflict" --force || true
+          EXISTING="$(gh issue list --label upstream-conflict --state open --limit 1 --json number --jq '.[0].number // empty')"
+          TITLE="上游同步冲突：chen08209/FlClash (${UPSTREAM_SHA}) - ${CONFLICT_FILES}"
+          if [ "${#TITLE}" -gt 200 ]; then
+            TITLE="${TITLE:0:197}..."
+          fi
+          if [ -n "$EXISTING" ]; then
+            OLD_BODY="$(gh issue view "$EXISTING" --json body --jq '.body')"
+            gh issue edit "$EXISTING" --title "$TITLE" --body-file /tmp/upstream-conflict-report.md
+            if ! grep -Fq "\`${UPSTREAM_SHA}\`" <<< "$OLD_BODY"; then
+              gh issue comment "$EXISTING" --body "上游有新提交 \`${UPSTREAM_SHA}\`，冲突仍存在（冲突文件：\`${CONFLICT_FILES}\`），已更新主楼清单。"
+            fi
+          else
+            gh issue create --title "$TITLE" --label upstream-conflict --body-file /tmp/upstream-conflict-report.md
+          fi
+
+      - name: Close Resolved Conflict Issues
+        if: steps.merge.outputs.conflict == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_SHA: ${{ steps.merge.outputs.upstream_sha }}
+        run: |
+          set -euo pipefail
+          for num in $(gh issue list --label upstream-conflict --state open --json number --jq '.[].number'); do
+            gh issue close "$num" --comment "上游合并冲突已解决，当前 \`main\` 已同步至 \`chen08209/FlClash\`（\`${UPSTREAM_SHA}\`）。"
+          done
 
       - name: Trigger APK Build on Update
         if: steps.merge.outputs.updated == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh workflow run custom-android-apk.yml
+
+      - name: Fail Workflow on Conflict
+        if: always() && steps.merge.outputs.conflict == 'true'
+        env:
+          CONFLICT_FILES: ${{ steps.merge.outputs.conflict_files }}
+        run: |
+          echo "::error::自动合并 chen08209/FlClash 发生代码冲突，冲突文件：${CONFLICT_FILES}"
+          exit 1
