@@ -97,16 +97,29 @@ Future<bool> openReleasePage(String tag) {
 }
 
 const String updateProxyHost = 'gh.19890704.xyz';
+const String _updateProxyOwner = 'tiger-git2022';
+
+/// Rewrites a GitHub URL owned by [_updateProxyOwner] to route through
+/// [updateProxyHost], or returns null for any other host or owner.
+Uri? proxyUpdateUri(Uri uri) {
+  if (uri.scheme != 'https') return null;
+  if (uri.host == 'github.com' &&
+      uri.path.startsWith('/$_updateProxyOwner/')) {
+    return uri.replace(host: updateProxyHost, path: '/github${uri.path}');
+  }
+  if (uri.host == 'api.github.com' &&
+      uri.path.startsWith('/repos/$_updateProxyOwner/')) {
+    return uri.replace(host: updateProxyHost, path: '/api${uri.path}');
+  }
+  return null;
+}
 
 Uri releaseAssetUri(String tag, String name) {
   return Uri.https('github.com', '/$repository/releases/download/$tag/$name');
 }
 
-Uri proxyReleaseAssetUri(String tag, String name) {
-  return Uri.https(
-    updateProxyHost,
-    '/github/$repository/releases/download/$tag/$name',
-  );
+Uri? proxyReleaseAssetUri(String tag, String name) {
+  return proxyUpdateUri(releaseAssetUri(tag, name));
 }
 
 Future<String> fileSha256(String path) {

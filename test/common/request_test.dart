@@ -81,6 +81,28 @@ class _UrlAdapter implements HttpClientAdapter {
   void close({bool force = false}) {}
 }
 
+class _CallbackAdapter implements HttpClientAdapter {
+  _CallbackAdapter(this.onFetch);
+
+  final Future<ResponseBody> Function(
+    RequestOptions options,
+    Future<void>? cancelFuture,
+  )
+  onFetch;
+
+  @override
+  Future<ResponseBody> fetch(
+    RequestOptions options,
+    Stream<Uint8List>? requestStream,
+    Future<void>? cancelFuture,
+  ) {
+    return onFetch(options, cancelFuture);
+  }
+
+  @override
+  void close({bool force = false}) {}
+}
+
 /// Answers the release list by its page and everything else with a 404.
 class _PageAdapter implements HttpClientAdapter {
   _PageAdapter(this.byPage);
@@ -533,6 +555,223 @@ void main() {
       });
 
       await expectLater(download(request), throwsA(isA<DioException>()));
+    });
+
+    test('proxyUpdateUri rewrites only tiger-git2022 GitHub URLs', () {
+      expect(
+        proxyUpdateUri(
+          Uri.https('github.com', '/tiger-git2022/FlClash/releases/latest'),
+        ).toString(),
+        'https://$updateProxyHost/github/tiger-git2022/FlClash/releases/latest',
+      );
+      expect(
+        proxyUpdateUri(
+          Uri.https(
+            'api.github.com',
+            '/repos/tiger-git2022/FlClash/releases/latest',
+          ),
+        ).toString(),
+        'https://$updateProxyHost/api/repos/tiger-git2022/FlClash/releases/latest',
+      );
+      expect(
+        proxyUpdateUri(
+          Uri.https('github.com', '/concord-net/FlClash/releases/latest'),
+        ),
+        isNull,
+      );
+      expect(
+        proxyUpdateUri(
+          Uri.https(
+            'api.github.com',
+            '/repos/concord-net/FlClash/releases/latest',
+          ),
+        ),
+        isNull,
+      );
+      expect(
+        proxyUpdateUri(
+          Uri.http('github.com', '/tiger-git2022/FlClash/releases/latest'),
+        ),
+        isNull,
+      );
+    });
+
+    test(
+      'resumes from GitHub direct via Range when proxy throughput is too slow',
+      () async {
+        final payload = Uint8List.fromList(
+          List<int>.generate(24, (i) => i + 1),
+        );
+        final payloadDigest = sha256.convert(payload).toString();
+        final seenRequests = <(String, String?)>[];
+        final slowController = StreamController<Uint8List>();
+        addTearDown(slowController.close);
+
+        final req = Request()
+          ..slowProxyWindow = const Duration(milliseconds: 80)
+          ..slowProxyCheckInterval = const Duration(milliseconds: 20)
+          ..slowProxyMinBytesPerSecond = 200 * 1024
+          ..directFallbackTimeout = const Duration(seconds: 2)
+          ..releaseDio.httpClientAdapter = _CallbackAdapter((
+            options,
+            cancelFuture,
+          ) async {
+            final range =
+                options.headers[HttpHeaders.rangeHeader]?.toString();
+            seenRequests.add((options.uri.host, range));
+            if (options.uri.path.endsWith(updateChecksumsName('v1.2.3'))) {
+              return ResponseBody.fromString('$payloadDigest  $name\n', 200);
+            }
+            if (options.uri.host == updateProxyHost) {
+              slowController.add(Uint8List.sublistView(payload, 0, 8));
+              return ResponseBody(
+                slowController.stream,
+                200,
+                headers: {
+                  HttpHeaders.contentLengthHeader: ['${payload.length}'],
+                },
+              );
+            }
+            expect(range, 'bytes=8-');
+            final rest = Uint8List.sublistView(payload, 8);
+            return ResponseBody.fromBytes(
+              rest,
+              206,
+              headers: {
+                HttpHeaders.contentLengthHeader: ['${rest.length}'],
+                HttpHeaders.contentRangeHeader: [
+                  'bytes 8-${payload.length - 1}/${payload.length}',
+                ],
+              },
+            );
+          });
+
+        final path = await download(req);
+
+        expect(await File(path).readAsBytes(), payload);
+        expect(seenRequests, [
+          (updateProxyHost, null),
+          (updateProxyHost, null),
+          ('github.com', 'bytes=8-'),
+        ]);
+      },
+    );
+
+    test(
+      'resumes on proxy without speed abort when GitHub direct fails',
+      () async {
+        final payload = Uint8List.fromList(
+          List<int>.generate(24, (i) => i + 10),
+        );
+        final payloadDigest = sha256.convert(payload).toString();
+        final seenRequests = <(String, String?)>[];
+        var proxyAssetCalls = 0;
+        final slowController = StreamController<Uint8List>();
+        final steadyController = StreamController<Uint8List>();
+        addTearDown(slowController.close);
+        addTearDown(steadyController.close);
+
+        final req = Request()
+          ..slowProxyWindow = const Duration(milliseconds: 80)
+          ..slowProxyCheckInterval = const Duration(milliseconds: 20)
+          ..slowProxyMinBytesPerSecond = 200 * 1024
+          ..directFallbackTimeout = const Duration(milliseconds: 80)
+          ..releaseDio.httpClientAdapter = _CallbackAdapter((
+            options,
+            cancelFuture,
+          ) async {
+            final range =
+                options.headers[HttpHeaders.rangeHeader]?.toString();
+            seenRequests.add((options.uri.host, range));
+            if (options.uri.path.endsWith(updateChecksumsName('v1.2.3'))) {
+              return ResponseBody.fromString('$payloadDigest  $name\n', 200);
+            }
+            if (options.uri.host == updateProxyHost) {
+              proxyAssetCalls += 1;
+              if (proxyAssetCalls == 1) {
+                slowController.add(Uint8List.sublistView(payload, 0, 10));
+                return ResponseBody(
+                  slowController.stream,
+                  200,
+                  headers: {
+                    HttpHeaders.contentLengthHeader: ['${payload.length}'],
+                  },
+                );
+              }
+              expect(range, 'bytes=10-');
+              final rest = Uint8List.sublistView(payload, 10);
+              unawaited(
+                Future<void>.delayed(const Duration(milliseconds: 120), () {
+                  if (!steadyController.isClosed) {
+                    steadyController.add(rest);
+                    unawaited(steadyController.close());
+                  }
+                }),
+              );
+              return ResponseBody(
+                steadyController.stream,
+                206,
+                headers: {
+                  HttpHeaders.contentLengthHeader: ['${rest.length}'],
+                  HttpHeaders.contentRangeHeader: [
+                    'bytes 10-${payload.length - 1}/${payload.length}',
+                  ],
+                },
+              );
+            }
+            // Simulate unreachable GitHub (no VPN) timing out.
+            await (cancelFuture ?? Completer<void>().future);
+            return ResponseBody.fromString('', 504);
+          });
+
+        final path = await download(req);
+
+        expect(await File(path).readAsBytes(), payload);
+        expect(seenRequests, [
+          (updateProxyHost, null),
+          (updateProxyHost, null),
+          ('github.com', 'bytes=10-'),
+          (updateProxyHost, 'bytes=10-'),
+        ]);
+      },
+    );
+
+    test('does not fall back to GitHub when cancelled by the user', () async {
+      final seenHosts = <String>[];
+      final stream = StreamController<Uint8List>();
+      addTearDown(stream.close);
+      final cancelToken = CancelToken();
+
+      final req = Request()
+        ..releaseDio.httpClientAdapter = _CallbackAdapter((
+          options,
+          cancelFuture,
+        ) async {
+          seenHosts.add(options.uri.host);
+          if (options.uri.path.endsWith(updateChecksumsName('v1.2.3'))) {
+            return ResponseBody.fromString('$digest  $name\n', 200);
+          }
+          unawaited(
+            Future<void>.delayed(
+              const Duration(milliseconds: 20),
+              cancelToken.cancel,
+            ),
+          );
+          return ResponseBody(stream.stream, 200);
+        });
+
+      await expectLater(
+        req.downloadVerifiedRelease(
+          tag: 'v1.2.3',
+          name: name,
+          directory: directory.path,
+          cancelToken: cancelToken,
+        ),
+        throwsA(
+          isA<DioException>().having(CancelToken.isCancel, 'isCancel', isTrue),
+        ),
+      );
+      expect(seenHosts, [updateProxyHost, updateProxyHost]);
     });
   });
 

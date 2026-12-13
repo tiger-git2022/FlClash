@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection' show ListQueue;
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -13,6 +14,11 @@ import 'package:fl_clash/state.dart';
 import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:path/path.dart' show join;
 
+const updateSlowProxyWindow = Duration(seconds: 8);
+const updateSlowProxyMinBytesPerSecond = 200 * 1024;
+const updateSlowProxyCheckInterval = Duration(seconds: 1);
+const updateDirectFallbackTimeout = Duration(seconds: 10);
+
 class Request {
   static const _releasesPerPage = 100;
   static const _releasePages = 5;
@@ -24,6 +30,19 @@ class Request {
   /// off, because what it fetches is installed, on Windows as administrator.
   @visibleForTesting
   late final Dio releaseDio;
+
+  @visibleForTesting
+  Duration slowProxyWindow = updateSlowProxyWindow;
+
+  @visibleForTesting
+  int slowProxyMinBytesPerSecond = updateSlowProxyMinBytesPerSecond;
+
+  @visibleForTesting
+  Duration slowProxyCheckInterval = updateSlowProxyCheckInterval;
+
+  @visibleForTesting
+  Duration directFallbackTimeout = updateDirectFallbackTimeout;
+
   String? userAgent;
 
   ProviderReader? _read;
@@ -127,45 +146,78 @@ class Request {
   /// feed answers without the hourly API quota but carries no release body,
   /// and holds only GitHub's ten newest entries, so each can be probed.
   Future<Map<String, dynamic>> newestOfAllReleases() async {
-    try {
-      for (var page = 1; page <= _releasePages; page++) {
-        final response = await dio.get<List<dynamic>>(
-          'https://api.github.com/repos/$repository/releases',
-          queryParameters: {'per_page': _releasesPerPage, 'page': page},
-          options: Options(responseType: ResponseType.json),
+    final apiUri = Uri.https('api.github.com', '/repos/$repository/releases');
+    final proxyApiUri = proxyUpdateUri(apiUri);
+    if (proxyApiUri != null) {
+      try {
+        return await _newestFromReleaseListApi(proxyApiUri);
+      } on DioException catch (error) {
+        commonPrint.log(
+          'release list proxy API failed: ${compactError(error)}',
+          logLevel: LogLevel.warning,
         );
-        final listed = response.data!;
-        final releases = {
-          for (final release in listed)
-            if (release case {'draft': false, 'tag_name': final String tag})
-              tag: release as Map<String, dynamic>,
-        };
-        for (final tag in _candidates(releases.keys)) {
-          if (releases[tag] case {
-            'assets': final List<dynamic> assets,
-          } when _namesChecksums(assets, tag)) {
-            return releases[tag]!;
-          }
-        }
-        if (listed.length < _releasesPerPage) {
-          break;
-        }
       }
-      throw FormatException('No ${appReleaseLine.name} release in the list');
+    }
+    try {
+      return await _newestFromReleaseListApi(apiUri);
     } on DioException catch (error) {
       commonPrint.log(
         'release list API failed: ${compactError(error)}',
         logLevel: LogLevel.warning,
       );
     }
-    final response = await dio.get<String>(
-      'https://github.com/$repository/releases.atom',
+    final feedUri = Uri.https('github.com', '/$repository/releases.atom');
+    final proxyFeedUri = proxyUpdateUri(feedUri);
+    Response<String>? response;
+    if (proxyFeedUri != null) {
+      try {
+        response = await dio.getUri<String>(
+          proxyFeedUri,
+          options: Options(responseType: ResponseType.plain),
+        );
+      } on DioException catch (error) {
+        commonPrint.log(
+          'release feed proxy failed: ${compactError(error)}',
+          logLevel: LogLevel.warning,
+        );
+      }
+    }
+    response ??= await dio.getUri<String>(
+      feedUri,
       options: Options(responseType: ResponseType.plain),
     );
     for (final tag in _candidates(releaseTagsOfFeed(response.data ?? ''))) {
       if (await _hasChecksums(tag)) return {'tag_name': tag};
     }
     throw FormatException('No ${appReleaseLine.name} release in the feed');
+  }
+
+  Future<Map<String, dynamic>> _newestFromReleaseListApi(Uri apiUri) async {
+    for (var page = 1; page <= _releasePages; page++) {
+      final response = await dio.getUri<List<dynamic>>(
+        apiUri.replace(
+          queryParameters: {'per_page': '$_releasesPerPage', 'page': '$page'},
+        ),
+        options: Options(responseType: ResponseType.json),
+      );
+      final listed = response.data!;
+      final releases = {
+        for (final release in listed)
+          if (release case {'draft': false, 'tag_name': final String tag})
+            tag: release as Map<String, dynamic>,
+      };
+      for (final tag in _candidates(releases.keys)) {
+        if (releases[tag] case {
+          'assets': final List<dynamic> assets,
+        } when _namesChecksums(assets, tag)) {
+          return releases[tag]!;
+        }
+      }
+      if (listed.length < _releasesPerPage) {
+        break;
+      }
+    }
+    throw FormatException('No ${appReleaseLine.name} release in the list');
   }
 
   Iterable<String> _candidates(Iterable<String> tags) =>
@@ -178,9 +230,35 @@ class Request {
 
   /// The feed lists bare tags too, such as one whose release is still building.
   Future<bool> _hasChecksums(String tag) async {
+    final checksums = updateChecksumsName(tag);
+    final directUri = releaseAssetUri(tag, checksums);
+    final proxyUri = proxyUpdateUri(directUri);
+    var proxyNotFound = false;
+    if (proxyUri != null) {
+      try {
+        await dio.headUri<void>(
+          proxyUri,
+          options: Options(
+            headers: const {'X-No-Redirect': '1'},
+            followRedirects: false,
+            validateStatus: (status) => status != null && status < 400,
+          ),
+        );
+        return true;
+      } on DioException catch (error) {
+        if (error.response?.statusCode == HttpStatus.notFound) {
+          proxyNotFound = true;
+        } else {
+          commonPrint.log(
+            'release checksum probe proxy failed: ${compactError(error)}',
+            logLevel: LogLevel.warning,
+          );
+        }
+      }
+    }
     try {
       await dio.headUri<void>(
-        releaseAssetUri(tag, updateChecksumsName(tag)),
+        directUri,
         options: Options(
           followRedirects: false,
           validateStatus: (status) => status != null && status < 400,
@@ -189,38 +267,53 @@ class Request {
       return true;
     } on DioException catch (error) {
       if (error.response?.statusCode == HttpStatus.notFound) return false;
+      if (proxyNotFound && error.response == null) return false;
       rethrow;
     }
   }
 
   /// The release page redirect still answers once the hourly API quota is spent.
   Future<Map<String, dynamic>> latestRelease() async {
-    try {
-      final response = await dio.get<Map<String, dynamic>>(
-        'https://$updateProxyHost/api/repos/$repository/releases/latest',
-        options: Options(responseType: ResponseType.json),
-      );
-      if (response.data != null) return response.data!;
-    } on DioException catch (error) {
-      commonPrint.log(
-        'latest release proxy API failed: ${compactError(error)}',
-        logLevel: LogLevel.warning,
-      );
+    final apiUri = Uri.https(
+      'api.github.com',
+      '/repos/$repository/releases/latest',
+    );
+    final redirectUri = Uri.https(
+      'github.com',
+      '/$repository/releases/latest',
+    );
+    final proxyApiUri = proxyUpdateUri(apiUri);
+    if (proxyApiUri != null) {
+      try {
+        final response = await dio.getUri<Map<String, dynamic>>(
+          proxyApiUri,
+          options: Options(responseType: ResponseType.json),
+        );
+        if (response.data != null) return response.data!;
+      } on DioException catch (error) {
+        commonPrint.log(
+          'latest release proxy API failed: ${compactError(error)}',
+          logLevel: LogLevel.warning,
+        );
+      }
+    }
+    final proxyRedirectUri = proxyUpdateUri(redirectUri);
+    if (proxyRedirectUri != null) {
+      try {
+        return await _latestReleaseFromRedirect(
+          proxyRedirectUri,
+          headers: const {'X-No-Redirect': '1'},
+        );
+      } on Object catch (error) {
+        commonPrint.log(
+          'latest release proxy redirect failed: ${compactError(error)}',
+          logLevel: LogLevel.warning,
+        );
+      }
     }
     try {
-      return await _latestReleaseFromRedirect(
-        'https://$updateProxyHost/github/$repository/releases/latest',
-        headers: const {'X-No-Redirect': '1'},
-      );
-    } on Object catch (error) {
-      commonPrint.log(
-        'latest release proxy redirect failed: ${compactError(error)}',
-        logLevel: LogLevel.warning,
-      );
-    }
-    try {
-      final response = await dio.get<Map<String, dynamic>>(
-        'https://api.github.com/repos/$repository/releases/latest',
+      final response = await dio.getUri<Map<String, dynamic>>(
+        apiUri,
         options: Options(responseType: ResponseType.json),
       );
       if (response.data != null) return response.data!;
@@ -230,17 +323,15 @@ class Request {
         logLevel: LogLevel.warning,
       );
     }
-    return _latestReleaseFromRedirect(
-      'https://github.com/$repository/releases/latest',
-    );
+    return _latestReleaseFromRedirect(redirectUri);
   }
 
   Future<Map<String, dynamic>> _latestReleaseFromRedirect(
-    String url, {
+    Uri uri, {
     Map<String, Object?>? headers,
   }) async {
-    final response = await dio.get<void>(
-      url,
+    final response = await dio.getUri<void>(
+      uri,
       options: Options(
         headers: headers,
         followRedirects: false,
@@ -264,19 +355,23 @@ class Request {
     CancelToken? cancelToken,
   }) async {
     final checksums = updateChecksumsName(tag);
+    final checksumsDirectUri = releaseAssetUri(tag, checksums);
+    final checksumsProxyUri = proxyUpdateUri(checksumsDirectUri);
     final sums = await _withProxyFallback(
-      proxy: () => _releaseFile(
-        checksums,
-        () => releaseDio.getUri<String>(
-          proxyReleaseAssetUri(tag, checksums),
-          options: Options(responseType: ResponseType.plain),
-          cancelToken: cancelToken,
-        ),
-      ),
+      proxy: checksumsProxyUri == null
+          ? null
+          : () => _releaseFile(
+              checksums,
+              () => releaseDio.getUri<String>(
+                checksumsProxyUri,
+                options: Options(responseType: ResponseType.plain),
+                cancelToken: cancelToken,
+              ),
+            ),
       direct: () => _releaseFile(
         checksums,
         () => releaseDio.getUri<String>(
-          releaseAssetUri(tag, checksums),
+          checksumsDirectUri,
           options: Options(responseType: ResponseType.plain),
           cancelToken: cancelToken,
         ),
@@ -291,25 +386,11 @@ class Request {
     // Download via releaseDio on all platforms (including Android) instead of
     // Android's DownloadManager, which delegates to JobScheduler and stalls at
     // 0 B/s when the device hits thermal throttling (e.g. wireless charging).
-    await _withProxyFallback(
-      proxy: () => _releaseFile(
-        name,
-        () => releaseDio.downloadUri(
-          proxyReleaseAssetUri(tag, name),
-          path,
-          onReceiveProgress: onReceiveProgress,
-          cancelToken: cancelToken,
-        ),
-      ),
-      direct: () => _releaseFile(
-        name,
-        () => releaseDio.downloadUri(
-          releaseAssetUri(tag, name),
-          path,
-          onReceiveProgress: onReceiveProgress,
-          cancelToken: cancelToken,
-        ),
-      ),
+    await _downloadReleaseAsset(
+      tag: tag,
+      name: name,
+      path: path,
+      onReceiveProgress: onReceiveProgress,
       cancelToken: cancelToken,
     );
     if (await fileSha256(path) != expected) {
@@ -319,23 +400,562 @@ class Request {
   }
 
   Future<T> _withProxyFallback<T>({
-    required Future<T> Function() proxy,
+    required Future<T> Function()? proxy,
     required Future<T> Function() direct,
     CancelToken? cancelToken,
   }) async {
+    if (proxy == null) {
+      return direct();
+    }
+    ReleaseFileMissingException? proxyMissing;
     try {
       return await proxy();
-    } on ReleaseFileMissingException {
-      rethrow;
+    } on ReleaseFileMissingException catch (error) {
+      if (cancelToken?.isCancelled == true) rethrow;
+      proxyMissing = error;
+      commonPrint.log(
+        'release proxy returned 404, falling back to GitHub: '
+        '${compactError(error)}',
+        logLevel: LogLevel.warning,
+      );
     } on Object catch (error) {
       if (cancelToken?.isCancelled == true) rethrow;
       commonPrint.log(
         'release proxy failed, falling back to GitHub: ${compactError(error)}',
         logLevel: LogLevel.warning,
       );
-      return direct();
+    }
+    try {
+      return await direct();
+    } on DioException catch (error) {
+      if (cancelToken?.isCancelled == true) rethrow;
+      if (proxyMissing != null && error.response == null) {
+        throw proxyMissing;
+      }
+      rethrow;
     }
   }
+
+  Future<void> _downloadReleaseAsset({
+    required String tag,
+    required String name,
+    required String path,
+    ProgressCallback? onReceiveProgress,
+    CancelToken? cancelToken,
+  }) async {
+    final directUri = releaseAssetUri(tag, name);
+    final proxyUri = proxyUpdateUri(directUri);
+    final existing = File(path);
+    if (await existing.exists()) {
+      await existing.delete();
+    }
+    if (proxyUri == null) {
+      await _releaseFile(
+        name,
+        () => _downloadAssetAttempt(
+          uri: directUri,
+          name: name,
+          path: path,
+          resumeFrom: 0,
+          onReceiveProgress: onReceiveProgress,
+          cancelToken: cancelToken,
+        ),
+      );
+      return;
+    }
+
+    ReleaseFileMissingException? proxyMissing;
+    try {
+      await _releaseFile(
+        name,
+        () => _downloadAssetAttempt(
+          uri: proxyUri,
+          name: name,
+          path: path,
+          resumeFrom: 0,
+          onReceiveProgress: onReceiveProgress,
+          cancelToken: cancelToken,
+          monitorSlowProxy: true,
+        ),
+      );
+      return;
+    } on _SlowProxyException catch (slow) {
+      if (cancelToken?.isCancelled == true) {
+        throw _cancelException(cancelToken!, proxyUri);
+      }
+      final savedBytes = await _existingFileLength(path);
+      commonPrint.log(
+        'release proxy too slow (${slow.bytesPerSecond.round()} B/s), '
+        'resuming from GitHub direct at $savedBytes bytes',
+        logLevel: LogLevel.warning,
+      );
+      try {
+        await _releaseFile(
+          name,
+          () => _downloadAssetAttempt(
+            uri: directUri,
+            name: name,
+            path: path,
+            resumeFrom: savedBytes,
+            onReceiveProgress: onReceiveProgress,
+            cancelToken: cancelToken,
+            timeout: directFallbackTimeout,
+          ),
+        );
+        return;
+      } on Object catch (directError) {
+        if (cancelToken?.isCancelled == true) {
+          throw _cancelException(cancelToken!, directUri);
+        }
+        final resumeBytes = await _existingFileLength(path);
+        commonPrint.log(
+          'GitHub direct fallback failed (${compactError(directError)}), '
+          'resuming via proxy without speed limit at $resumeBytes bytes',
+          logLevel: LogLevel.warning,
+        );
+        await _releaseFile(
+          name,
+          () => _downloadAssetAttempt(
+            uri: proxyUri,
+            name: name,
+            path: path,
+            resumeFrom: resumeBytes,
+            onReceiveProgress: onReceiveProgress,
+            cancelToken: cancelToken,
+          ),
+        );
+        return;
+      }
+    } on ReleaseFileMissingException catch (error) {
+      if (cancelToken?.isCancelled == true) {
+        throw _cancelException(cancelToken!, proxyUri);
+      }
+      proxyMissing = error;
+      commonPrint.log(
+        'release proxy returned 404, falling back to GitHub: '
+        '${compactError(error)}',
+        logLevel: LogLevel.warning,
+      );
+    } on Object catch (error) {
+      if (cancelToken?.isCancelled == true) {
+        throw _cancelException(cancelToken!, proxyUri);
+      }
+      commonPrint.log(
+        'release proxy download failed, falling back to GitHub: '
+        '${compactError(error)}',
+        logLevel: LogLevel.warning,
+      );
+    }
+
+    final savedBytes = await _existingFileLength(path);
+    try {
+      await _releaseFile(
+        name,
+        () => _downloadAssetAttempt(
+          uri: directUri,
+          name: name,
+          path: path,
+          resumeFrom: savedBytes,
+          onReceiveProgress: onReceiveProgress,
+          cancelToken: cancelToken,
+        ),
+      );
+    } on DioException catch (error) {
+      if (cancelToken?.isCancelled == true) {
+        throw _cancelException(cancelToken!, directUri);
+      }
+      if (proxyMissing != null && error.response == null) {
+        throw proxyMissing;
+      }
+      rethrow;
+    }
+  }
+
+  Future<int> _downloadAssetAttempt({
+    required Uri uri,
+    required String name,
+    required String path,
+    required int resumeFrom,
+    ProgressCallback? onReceiveProgress,
+    CancelToken? cancelToken,
+    bool monitorSlowProxy = false,
+    Duration? timeout,
+  }) async {
+    if (cancelToken?.isCancelled == true) {
+      throw _cancelException(cancelToken!, uri);
+    }
+
+    final attemptCancel = CancelToken();
+    var attemptActive = true;
+    var completedNormally = false;
+    Timer? speedTimer;
+    Timer? stallTimer;
+    ResponseBody? body;
+    StreamSubscription<Uint8List>? subscription;
+    RandomAccessFile? raf;
+    void Function(DioException error)? onUserCancel;
+
+    if (cancelToken != null) {
+      unawaited(
+        cancelToken.whenCancel.then((error) {
+          if (!attemptActive) return;
+          if (!attemptCancel.isCancelled) {
+            attemptCancel.cancel(error);
+          }
+          onUserCancel?.call(error);
+        }),
+      );
+    }
+
+    try {
+      final headers = <String, Object>{
+        HttpHeaders.acceptEncodingHeader: 'identity',
+        if (resumeFrom > 0) HttpHeaders.rangeHeader: 'bytes=$resumeFrom-',
+      };
+      final stopwatch = Stopwatch()..start();
+      var requestFuture = releaseDio.getUri<ResponseBody>(
+        uri,
+        options: Options(
+          responseType: ResponseType.stream,
+          headers: headers,
+        ),
+        cancelToken: attemptCancel,
+      );
+      if (monitorSlowProxy) {
+        requestFuture = requestFuture.timeout(
+          slowProxyWindow,
+          onTimeout: () {
+            if (!attemptCancel.isCancelled) {
+              attemptCancel.cancel('slow proxy');
+            }
+            throw _SlowProxyException(
+              savedBytes: resumeFrom,
+              bytesPerSecond: 0,
+            );
+          },
+        );
+      } else if (timeout != null) {
+        requestFuture = requestFuture.timeout(
+          timeout,
+          onTimeout: () {
+            if (!attemptCancel.isCancelled) {
+              attemptCancel.cancel('direct timeout');
+            }
+            throw DioException(
+              requestOptions: RequestOptions(path: uri.toString()),
+              type: DioExceptionType.connectionTimeout,
+              message: 'Direct fallback timed out after ${timeout.inSeconds}s',
+            );
+          },
+        );
+      }
+
+      final Response<ResponseBody> response;
+      try {
+        response = await requestFuture;
+      } on DioException catch (error) {
+        if (cancelToken?.isCancelled == true) {
+          throw _cancelException(cancelToken!, uri);
+        }
+        if (resumeFrom > 0 &&
+            error.response?.statusCode ==
+                HttpStatus.requestedRangeNotSatisfiable) {
+          final rangeTotal = _parseUnsatisfiableTotal(
+            error.response?.headers.value(HttpHeaders.contentRangeHeader),
+          );
+          if (rangeTotal != null && rangeTotal == resumeFrom) {
+            completedNormally = true;
+            return resumeFrom;
+          }
+          return _downloadAssetAttempt(
+            uri: uri,
+            name: name,
+            path: path,
+            resumeFrom: 0,
+            onReceiveProgress: onReceiveProgress,
+            cancelToken: cancelToken,
+            monitorSlowProxy: monitorSlowProxy,
+            timeout: timeout,
+          );
+        }
+        rethrow;
+      }
+
+      body = response.data;
+      if (body == null) {
+        throw DioException(
+          requestOptions: response.requestOptions,
+          response: response,
+          type: DioExceptionType.badResponse,
+          message: 'Empty response body for $name',
+        );
+      }
+
+      final statusCode = response.statusCode ?? HttpStatus.ok;
+      final contentLength = _parseContentLength(
+        response.headers.value(HttpHeaders.contentLengthHeader),
+      );
+      var baseBytes = 0;
+      var totalBytes = -1;
+      var append = false;
+
+      if (resumeFrom > 0 && statusCode == HttpStatus.partialContent) {
+        final contentRangeHeader = response.headers.value(
+          HttpHeaders.contentRangeHeader,
+        );
+        if (contentRangeHeader != null) {
+          final parsed = _parseContentRange(contentRangeHeader);
+          if (parsed == null || parsed.start != resumeFrom) {
+            throw FormatException(
+              'Unexpected Content-Range for $name: $contentRangeHeader',
+            );
+          }
+          totalBytes =
+              parsed.total ??
+              (contentLength != null ? resumeFrom + contentLength : -1);
+        } else {
+          totalBytes = contentLength != null ? resumeFrom + contentLength : -1;
+        }
+        baseBytes = resumeFrom;
+        append = true;
+      } else {
+        baseBytes = 0;
+        totalBytes = contentLength ?? -1;
+        append = false;
+      }
+
+      final file = File(path);
+      await file.parent.create(recursive: true);
+      final fileHandle = await file.open(
+        mode: append ? FileMode.append : FileMode.write,
+      );
+      raf = fileHandle;
+
+      var receivedInAttempt = 0;
+      final speedWindow = monitorSlowProxy
+          ? _RollingSpeedWindow(slowProxyWindow)
+          : null;
+      final completer = Completer<void>();
+
+      void fail(Object error, [StackTrace? stackTrace]) {
+        if (!completer.isCompleted) {
+          completer.completeError(error, stackTrace ?? StackTrace.current);
+        }
+      }
+
+      void resetStallTimer() {
+        final stallTimeout = timeout;
+        if (stallTimeout == null) return;
+        stallTimer?.cancel();
+        stallTimer = Timer(stallTimeout, () {
+          if (completer.isCompleted) return;
+          if (!attemptCancel.isCancelled) {
+            attemptCancel.cancel('direct stall timeout');
+          }
+          fail(
+            DioException.receiveTimeout(
+              timeout: stallTimeout,
+              requestOptions: response.requestOptions,
+            ),
+          );
+        });
+      }
+
+      void checkSlowProxy() {
+        if (speedWindow == null || completer.isCompleted) return;
+        final bps = speedWindow.bytesPerSecond(stopwatch.elapsed);
+        if (bps != null && bps < slowProxyMinBytesPerSecond) {
+          if (!attemptCancel.isCancelled) {
+            attemptCancel.cancel('slow proxy');
+          }
+          fail(
+            _SlowProxyException(
+              savedBytes: baseBytes + receivedInAttempt,
+              bytesPerSecond: bps,
+            ),
+          );
+        }
+      }
+
+      onUserCancel = (error) {
+        if (!attemptCancel.isCancelled) {
+          attemptCancel.cancel(error);
+        }
+        fail(error);
+      };
+
+      if (cancelToken?.isCancelled == true) {
+        throw _cancelException(cancelToken!, uri);
+      }
+
+      if (monitorSlowProxy) {
+        speedTimer = Timer.periodic(
+          slowProxyCheckInterval,
+          (_) => checkSlowProxy(),
+        );
+      }
+      resetStallTimer();
+
+      subscription = body.stream.listen(
+        (chunk) {
+          if (completer.isCompleted) return;
+          try {
+            if (chunk.isNotEmpty) {
+              fileHandle.writeFromSync(chunk);
+              receivedInAttempt += chunk.length;
+              resetStallTimer();
+              speedWindow?.add(stopwatch.elapsed, chunk.length);
+              onReceiveProgress?.call(
+                baseBytes + receivedInAttempt,
+                totalBytes,
+              );
+            }
+            checkSlowProxy();
+          } catch (error, stackTrace) {
+            fail(error, stackTrace);
+          }
+        },
+        onError: (Object error, StackTrace stackTrace) {
+          fail(error, stackTrace);
+        },
+        onDone: () {
+          if (completer.isCompleted) return;
+          if (contentLength != null && receivedInAttempt < contentLength) {
+            fail(
+              DioException(
+                requestOptions: response.requestOptions,
+                response: response,
+                type: DioExceptionType.connectionError,
+                message:
+                    'Incomplete download for $name: '
+                    '$receivedInAttempt/$contentLength bytes',
+              ),
+            );
+            return;
+          }
+          completer.complete();
+        },
+        cancelOnError: true,
+      );
+
+      await completer.future;
+      completedNormally = true;
+      return baseBytes + receivedInAttempt;
+    } finally {
+      attemptActive = false;
+      speedTimer?.cancel();
+      stallTimer?.cancel();
+      if (!completedNormally && !attemptCancel.isCancelled) {
+        attemptCancel.cancel();
+      }
+      if (subscription != null) {
+        try {
+          await subscription.cancel();
+        } catch (_) {}
+      } else if (body != null && !completedNormally) {
+        try {
+          await body.stream.listen((_) {}, onError: (Object _) {}).cancel();
+        } catch (_) {}
+      }
+      if (raf != null) {
+        try {
+          await raf.close();
+        } catch (_) {}
+      }
+    }
+  }
+}
+
+final class _SlowProxyException implements Exception {
+  const _SlowProxyException({
+    required this.savedBytes,
+    required this.bytesPerSecond,
+  });
+
+  final int savedBytes;
+  final double bytesPerSecond;
+
+  @override
+  String toString() =>
+      '_SlowProxyException(savedBytes: $savedBytes, '
+      'bytesPerSecond: ${bytesPerSecond.round()})';
+}
+
+final class _RollingSpeedWindow {
+  _RollingSpeedWindow(this.window);
+
+  final Duration window;
+  final ListQueue<({Duration at, int bytes})> _samples = ListQueue();
+  int _windowBytes = 0;
+
+  void add(Duration elapsed, int bytes) {
+    if (bytes <= 0) return;
+    _samples.addLast((at: elapsed, bytes: bytes));
+    _windowBytes += bytes;
+    _prune(elapsed);
+  }
+
+  void _prune(Duration elapsed) {
+    final cutoff = elapsed - window;
+    while (_samples.isNotEmpty && _samples.first.at < cutoff) {
+      _windowBytes -= _samples.removeFirst().bytes;
+    }
+  }
+
+  double? bytesPerSecond(Duration elapsed) {
+    if (elapsed < window) return null;
+    _prune(elapsed);
+    final seconds = window.inMicroseconds / Duration.microsecondsPerSecond;
+    if (seconds <= 0) return double.infinity;
+    return _windowBytes / seconds;
+  }
+}
+
+final _contentRangePattern = RegExp(
+  r'^bytes\s+(\d+)-(\d+)/(\d+|\*)$',
+  caseSensitive: false,
+);
+final _unsatisfiableRangePattern = RegExp(
+  r'^bytes\s+\*/(\d+)$',
+  caseSensitive: false,
+);
+
+({int start, int end, int? total})? _parseContentRange(String header) {
+  final match = _contentRangePattern.firstMatch(header.trim());
+  if (match == null) return null;
+  final start = int.tryParse(match[1]!);
+  final end = int.tryParse(match[2]!);
+  if (start == null || end == null || end < start) return null;
+  final totalStr = match[3]!;
+  final total = totalStr == '*' ? null : int.tryParse(totalStr);
+  return (start: start, end: end, total: total);
+}
+
+int? _parseUnsatisfiableTotal(String? header) {
+  if (header == null) return null;
+  final match = _unsatisfiableRangePattern.firstMatch(header.trim());
+  return match == null ? null : int.tryParse(match[1]!);
+}
+
+int? _parseContentLength(String? header) {
+  if (header == null) return null;
+  final value = int.tryParse(header.trim());
+  if (value == null || value < 0) return null;
+  return value;
+}
+
+Future<int> _existingFileLength(String path) async {
+  final file = File(path);
+  if (!await file.exists()) return 0;
+  return file.length();
+}
+
+DioException _cancelException(CancelToken cancelToken, Uri uri) {
+  return cancelToken.cancelError ??
+      DioException.requestCancelled(
+        requestOptions: RequestOptions(path: uri.toString()),
+        reason: 'cancelled',
+      );
 }
 
 // DownloadManager reports an HTTP failure by its status code.
