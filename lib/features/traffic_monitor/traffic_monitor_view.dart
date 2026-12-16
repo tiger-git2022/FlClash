@@ -3,8 +3,11 @@ import 'dart:async';
 import 'package:fl_clash/common/common.dart';
 import 'package:fl_clash/features/form/form.dart';
 import 'package:fl_clash/features/traffic_monitor/traffic_monitor_service.dart';
+import 'package:fl_clash/providers/action.dart';
+import 'package:fl_clash/ui/icons/icons.dart';
 import 'package:fl_clash/widgets/widgets.dart';
 import 'package:flutter/widgets.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:prism_ui/banner.dart';
 
 String _fmtBytes(int bytes) {
@@ -16,14 +19,14 @@ String _fmtBytes(int bytes) {
   return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
 }
 
-class TrafficMonitorView extends StatefulWidget {
+class TrafficMonitorView extends ConsumerStatefulWidget {
   const TrafficMonitorView({super.key});
 
   @override
-  State<TrafficMonitorView> createState() => _TrafficMonitorViewState();
+  ConsumerState<TrafficMonitorView> createState() => _TrafficMonitorViewState();
 }
 
-class _TrafficMonitorViewState extends State<TrafficMonitorView> {
+class _TrafficMonitorViewState extends ConsumerState<TrafficMonitorView> {
   final _svc = TrafficMonitorService.instance;
 
   String _range = 'today';
@@ -31,6 +34,7 @@ class _TrafficMonitorViewState extends State<TrafficMonitorView> {
   bool _billed = true;
   String _tab = 'apps';
   String? _expandedKey;
+  bool _obscureToken = true;
 
   late final TextEditingController _deviceCtrl;
   late final TextEditingController _gistIdCtrl;
@@ -44,6 +48,7 @@ class _TrafficMonitorViewState extends State<TrafficMonitorView> {
     _tokenCtrl = TextEditingController(text: _svc.gistToken);
     _svc.addListener(_onUpdate);
     unawaited(_svc.refreshAppNames());
+    unawaited(ref.read(usageActionProvider.notifier).collect());
   }
 
   @override
@@ -373,23 +378,116 @@ class _TrafficMonitorViewState extends State<TrafficMonitorView> {
             ),
             FormRow(
               title: 'Gist ID',
-              trailing: FormRowTextField(
-                controller: _gistIdCtrl,
-                hintText: '粘贴私有 Gist ID',
-                autocorrect: false,
+              trailing: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Flexible(
+                    child: FormRowTextField(
+                      controller: _gistIdCtrl,
+                      hintText: '粘贴私有 Gist ID',
+                      autocorrect: false,
+                    ),
+                  ),
+                  MinIconButtonTheme(
+                    child: IconButton(
+                      tooltip: '复制 Gist ID',
+                      icon: const GlyphIcon(AppGlyphs.copy),
+                      onPressed: () {
+                        final gid = _gistIdCtrl.text.trim();
+                        if (gid.isEmpty) {
+                          dialogs.showBanner(
+                            '当前未填写 Gist ID',
+                            level: BannerLevel.warning,
+                          );
+                          return;
+                        }
+                        unawaited(dialogs.copy(gid));
+                      },
+                    ),
+                  ),
+                ],
               ),
             ),
             FormRow(
               title: 'GitHub Token',
-              trailing: FormRowTextField(
-                controller: _tokenCtrl,
-                hintText: 'ghp_...（仅需 gist 权限）',
-                obscureText: true,
-                autocorrect: false,
+              trailing: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Flexible(
+                    child: FormRowTextField(
+                      controller: _tokenCtrl,
+                      hintText: 'ghp_...（仅需 gist 权限）',
+                      obscureText: _obscureToken,
+                      autocorrect: false,
+                      enableSuggestions: false,
+                      enableIMEPersonalizedLearning: false,
+                      onChanged: (_) {
+                        if (!_obscureToken) {
+                          setState(() {});
+                        }
+                      },
+                    ),
+                  ),
+                  MinIconButtonTheme(
+                    child: IconButton(
+                      tooltip: _obscureToken ? '显示 Token' : '隐藏 Token',
+                      icon: GlyphIcon(
+                        _obscureToken ? AppGlyphs.eye : AppGlyphs.eyeOff,
+                      ),
+                      onPressed: () {
+                        setState(() {
+                          _obscureToken = !_obscureToken;
+                        });
+                      },
+                    ),
+                  ),
+                  MinIconButtonTheme(
+                    child: IconButton(
+                      tooltip: '复制 Token',
+                      icon: const GlyphIcon(AppGlyphs.copy),
+                      onPressed: () {
+                        final token = _tokenCtrl.text.trim();
+                        if (token.isEmpty) {
+                          dialogs.showBanner(
+                            '当前未填写 GitHub Token',
+                            level: BannerLevel.warning,
+                          );
+                          return;
+                        }
+                        unawaited(dialogs.copy(token));
+                      },
+                    ),
+                  ),
+                ],
               ),
             ),
           ],
         ),
+        if (!_obscureToken && _tokenCtrl.text.trim().isNotEmpty) ...[
+          const SizedBox(height: 8),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            decoration: BoxDecoration(
+              color: cs.primaryContainer.withValues(alpha: 0.25),
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '当前 GitHub Token（长按可选中，或点上方图标一键复制）',
+                  style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant),
+                ),
+                const SizedBox(height: 4),
+                SelectableText(
+                  _tokenCtrl.text.trim(),
+                  style: const TextStyle(fontSize: 13),
+                ),
+              ],
+            ),
+          ),
+        ],
         const SizedBox(height: 12),
         Row(
           children: [
@@ -458,7 +556,7 @@ class _TrafficMonitorViewState extends State<TrafficMonitorView> {
         ),
         const SizedBox(height: 4),
         Text(
-          '开启后每 5 分钟自动上传一次汇总，与电脑端 http://127.0.0.1:17890 自动合并显示。',
+          '开启后每 30 分钟自动上传一次汇总，与电脑端 http://127.0.0.1:17890 自动合并显示。',
           style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
         ),
       ],
