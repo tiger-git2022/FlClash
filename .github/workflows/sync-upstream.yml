@@ -117,20 +117,20 @@ jobs:
           CONFLICT_FILES: ${{ steps.merge.outputs.conflict_files }}
         run: |
           set -euo pipefail
-          gh label create upstream-conflict --color D93F0B --description "Upstream sync merge conflict" --force || true
-          EXISTING="$(gh issue list --label upstream-conflict --state open --limit 1 --json number --jq '.[0].number // empty')"
+          gh label create upstream-conflict --repo "$GITHUB_REPOSITORY" --color D93F0B --description "Upstream sync merge conflict" --force || true
+          EXISTING="$(gh issue list --repo "$GITHUB_REPOSITORY" --label upstream-conflict --state open --limit 1 --json number --jq '.[0].number // empty')"
           TITLE="上游同步冲突：chen08209/FlClash (${UPSTREAM_SHA}) - ${CONFLICT_FILES}"
           if [ "${#TITLE}" -gt 200 ]; then
             TITLE="${TITLE:0:197}..."
           fi
           if [ -n "$EXISTING" ]; then
-            OLD_BODY="$(gh issue view "$EXISTING" --json body --jq '.body')"
-            gh issue edit "$EXISTING" --title "$TITLE" --body-file /tmp/upstream-conflict-report.md
+            OLD_BODY="$(gh issue view "$EXISTING" --repo "$GITHUB_REPOSITORY" --json body --jq '.body')"
+            gh issue edit "$EXISTING" --repo "$GITHUB_REPOSITORY" --title "$TITLE" --body-file /tmp/upstream-conflict-report.md
             if ! grep -Fq "\`${UPSTREAM_SHA}\`" <<< "$OLD_BODY"; then
-              gh issue comment "$EXISTING" --body "上游有新提交 \`${UPSTREAM_SHA}\`，冲突仍存在（冲突文件：\`${CONFLICT_FILES}\`），已更新主楼清单。"
+              gh issue comment "$EXISTING" --repo "$GITHUB_REPOSITORY" --body "上游有新提交 \`${UPSTREAM_SHA}\`，冲突仍存在（冲突文件：\`${CONFLICT_FILES}\`），已更新主楼清单。"
             fi
           else
-            gh issue create --title "$TITLE" --label upstream-conflict --body-file /tmp/upstream-conflict-report.md
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$TITLE" --label upstream-conflict --body-file /tmp/upstream-conflict-report.md
           fi
 
       - name: Close Resolved Conflict Issues
@@ -140,15 +140,15 @@ jobs:
           UPSTREAM_SHA: ${{ steps.merge.outputs.upstream_sha }}
         run: |
           set -euo pipefail
-          for num in $(gh issue list --label upstream-conflict --state open --json number --jq '.[].number'); do
-            gh issue close "$num" --comment "上游合并冲突已解决，当前 \`main\` 已同步至 \`chen08209/FlClash\`（\`${UPSTREAM_SHA}\`）。"
+          for num in $(gh issue list --repo "$GITHUB_REPOSITORY" --label upstream-conflict --state open --json number --jq '.[].number'); do
+            gh issue close "$num" --repo "$GITHUB_REPOSITORY" --comment "上游合并冲突已解决，当前 \`main\` 已同步至 \`chen08209/FlClash\`（\`${UPSTREAM_SHA}\`）。"
           done
 
       - name: Trigger APK Build on Update
         if: steps.merge.outputs.updated == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh workflow run custom-android-apk.yml
+        run: gh workflow run custom-android-apk.yml --repo "$GITHUB_REPOSITORY"
 
       - name: Fail Workflow on Conflict
         if: always() && steps.merge.outputs.conflict == 'true'

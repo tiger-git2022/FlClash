@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:dio/dio.dart';
 import 'package:fl_clash/common/common.dart';
+import 'package:fl_clash/database/usage.dart';
 import 'package:fl_clash/models/models.dart';
 import 'package:fl_clash/plugins/app.dart';
 import 'package:flutter/foundation.dart';
@@ -50,6 +51,7 @@ final _multRe1 = RegExp(r'(\d+(?:\.\d+)?)\s*[xX×倍](?![a-zA-Z0-9])');
 final _multRe2 = RegExp(r'(?<![a-zA-Z0-9])[xX×]\s*(\d+(?:\.\d+)?)(?![a-zA-Z0-9])');
 
 const _builtinAppNames = <String, String>{
+  'concord': 'FlClash 内核',
   'mihomo': 'FlClash 内核',
   'com.follow.clash': 'FlClash',
   'com.follow.clash.dev': 'FlClash (定制版)',
@@ -490,12 +492,15 @@ class TrafficMonitorService extends ChangeNotifier {
   bool _dirty = false;
   String? _storePath;
 
-  final Map<String, _ConnMeta> _conns = {};
+  final Map<int, _ConnMeta> _conns = {};
   final Map<String, TrafficBucket> _daily = {};
   final Map<String, HourlyTotal> _hourly = {};
   final Map<String, String> _appNames = {};
   Map<String, String> _geositeMap = {};
   bool installedAppsPermissionMissing = false;
+  int _lastUsageBatchId = 0;
+
+  Future<void> Function()? onBeforeSync;
 
   String deviceName = 'PHONE';
   String gistId = '';
@@ -706,7 +711,7 @@ class TrafficMonitorService extends ChangeNotifier {
     }
   }
 
-  void recordTraffic(Map<String, RequestTraffic> traffic) {
+  void recordTraffic(Map<int, RequestTraffic> traffic) {
     if (traffic.isEmpty) return;
     var changed = false;
     for (final entry in traffic.entries) {
@@ -728,11 +733,80 @@ class TrafficMonitorService extends ChangeNotifier {
     }
   }
 
+  void recordUsageBatches(List<UsageStored> batches) {
+    if (batches.isEmpty) return;
+    final seen = _lastUsageBatchId == 0
+        ? -1
+        : batches.indexWhere((b) => b.id == _lastUsageBatchId);
+    final added = batches
+        .skip(seen + 1)
+        .where((b) => b.samples.isNotEmpty)
+        .toList();
+    if (added.isEmpty) return;
+    var changed = false;
+    for (final batch in added) {
+      for (final sample in batch.samples) {
+        if (sample.up <= 0 && sample.down <= 0) continue;
+        final dt = sample.slot.toLocal();
+        final appKey = sample.app.trim().isNotEmpty
+            ? sample.app.trim()
+            : '(系统/未知)';
+        final host = sample.host.trim().isNotEmpty
+            ? sample.host.trim()
+            : (sample.domain.trim().isNotEmpty
+                  ? sample.domain.trim()
+                  : '(未知)');
+        final root = extractRootDomain(host);
+        final node = sample.node.trim().isNotEmpty
+            ? sample.node.trim()
+            : (sample.direct ? 'DIRECT' : '(未知)');
+        final isProxy =
+            !sample.direct && !_directChains.contains(node.toUpperCase());
+        _addDeltaAt(
+          now: dt,
+          app: appKey,
+          host: host,
+          root: root,
+          isProxy: isProxy,
+          node: node,
+          du: sample.up,
+          dd: sample.down,
+        );
+        changed = true;
+      }
+      _lastUsageBatchId = batch.id;
+    }
+    if (changed) {
+      notifyListeners();
+    }
+  }
+
   void _addDelta(_ConnMeta m, int du, int dd) {
-    final now = DateTime.now();
+    _addDeltaAt(
+      now: DateTime.now(),
+      app: m.app,
+      host: m.host,
+      root: m.root,
+      isProxy: m.isProxy,
+      node: m.node,
+      du: du,
+      dd: dd,
+    );
+  }
+
+  void _addDeltaAt({
+    required DateTime now,
+    required String app,
+    required String host,
+    required String root,
+    required bool isProxy,
+    required String node,
+    required int du,
+    required int dd,
+  }) {
     final day = _dayStr(now);
     final hour = _hourStr(now);
-    final key = '$day|${m.app}|${m.host}|${m.isProxy ? 1 : 0}|${m.node}';
+    final key = '$day|$app|$host|${isProxy ? 1 : 0}|$node';
 
     final b = _daily[key];
     if (b != null) {
@@ -741,11 +815,11 @@ class TrafficMonitorService extends ChangeNotifier {
     } else {
       _daily[key] = TrafficBucket(
         day: day,
-        app: m.app,
-        host: m.host,
-        root: m.root,
-        isProxy: m.isProxy,
-        node: m.node,
+        app: app,
+        host: host,
+        root: root,
+        isProxy: isProxy,
+        node: node,
         up: du,
         down: dd,
       );
@@ -755,8 +829,8 @@ class TrafficMonitorService extends ChangeNotifier {
       hour,
       () => HourlyTotal(hour: hour, day: day),
     );
-    if (m.isProxy) {
-      final mult = extractNodeMultiplier(m.node, true);
+    if (isProxy) {
+      final mult = extractNodeMultiplier(node, true);
       h.pu += du;
       h.pd += dd;
       h.bpu += (du * mult).round();
@@ -832,6 +906,7 @@ class TrafficMonitorService extends ChangeNotifier {
     _dirty = false;
     try {
       final payload = buildSyncPayload();
+      payload['lastUsageBatchId'] = _lastUsageBatchId;
       final tmp = File('$path.tmp');
       await tmp.writeAsString(jsonEncode(payload), flush: true);
       await tmp.rename(path);
@@ -846,6 +921,7 @@ class TrafficMonitorService extends ChangeNotifier {
     try {
       final raw = await file.readAsString();
       final doc = jsonDecode(raw) as Map<String, dynamic>;
+      _lastUsageBatchId = (doc['lastUsageBatchId'] as num?)?.toInt() ?? 0;
       final dList = doc['daily'] as List<dynamic>? ?? const [];
       for (final item in dList) {
         if (item is Map<String, dynamic>) {
@@ -879,6 +955,10 @@ class TrafficMonitorService extends ChangeNotifier {
       return false;
     }
     if (isSyncing) return false;
+
+    try {
+      await onBeforeSync?.call();
+    } catch (_) {}
 
     final payload = buildSyncPayload();
     final at = payload['allTime'] as Map<String, dynamic>?;
