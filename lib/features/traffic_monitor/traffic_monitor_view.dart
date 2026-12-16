@@ -8,7 +8,6 @@ import 'package:fl_clash/ui/icons/icons.dart';
 import 'package:fl_clash/widgets/widgets.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:prism_ui/banner.dart';
 
 String _fmtBytes(int bytes) {
   if (bytes < 1024) return '$bytes B';
@@ -556,7 +555,7 @@ class _TrafficMonitorViewState extends ConsumerState<TrafficMonitorView> {
         ),
         const SizedBox(height: 4),
         Text(
-          '开启后每 30 分钟自动上传一次汇总，与电脑端 http://127.0.0.1:17890 自动合并显示。',
+          '开启后在启动、切回前台、连接/断开 VPN 及有新流量时自动同步（至少间隔 3 分钟，兜底每 30 分钟一次），与电脑端 http://127.0.0.1:17890 自动合并显示。',
           style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
         ),
       ],

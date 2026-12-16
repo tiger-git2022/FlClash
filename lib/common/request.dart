@@ -15,7 +15,6 @@ import 'package:fl_clash/common/release_asset.dart';
 import 'package:fl_clash/common/release_version.dart';
 import 'package:fl_clash/common/string.dart';
 import 'package:fl_clash/enum/enum.dart';
-import 'package:fl_clash/plugins/app.dart';
 import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:path/path.dart' show join;
 
@@ -667,7 +666,7 @@ class Request {
             completedNormally = true;
             return resumeFrom;
           }
-          return _downloadAssetAttempt(
+          return await _downloadAssetAttempt(
             uri: uri,
             name: name,
             path: path,

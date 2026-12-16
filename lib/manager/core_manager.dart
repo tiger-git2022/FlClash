@@ -103,6 +103,9 @@ class _CoreContainerState extends ConsumerState<CoreManager> {
       if (visible && _usageOn) {
         _collectUsage();
       }
+      if (visible) {
+        TrafficMonitorService.instance.scheduleAutoSync();
+      }
       _syncUsage();
     }, fireImmediately: true);
     ref.listenManual(
@@ -120,6 +123,9 @@ class _CoreContainerState extends ConsumerState<CoreManager> {
         if (!ref.read(appSettingProvider).trafficStatistics) {
           unawaited(ref.read(usageActionProvider.notifier).stop());
         }
+        TrafficMonitorService.instance.scheduleAutoSync(
+          delay: const Duration(seconds: 5),
+        );
       } else if (next != CoreStatus.connected) {
         _closeFeeds();
         ref.read(proxiesActionProvider.notifier).closeGroupsFeed();
@@ -127,6 +133,9 @@ class _CoreContainerState extends ConsumerState<CoreManager> {
       if (prev == CoreStatus.connected && next != CoreStatus.connected) {
         ref.read(connectionBookProvider).clear();
         ref.read(requestsProvider.notifier).closeAll();
+        TrafficMonitorService.instance.scheduleAutoSync(
+          delay: const Duration(seconds: 2),
+        );
       }
       _syncUsage();
     }, fireImmediately: true);

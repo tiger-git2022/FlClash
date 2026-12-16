@@ -511,6 +511,7 @@ class TrafficMonitorService extends ChangeNotifier {
 
   Timer? _saveTimer;
   Timer? _syncTimer;
+  Timer? _autoSyncDebounce;
   String? _lastSyncedSignature;
 
   static const _kDeviceName = 'tm_device_name';
@@ -572,14 +573,34 @@ class TrafficMonitorService extends ChangeNotifier {
           unawaited(syncToGist(force: false));
         }
       });
-      if (seededDefaultSync) {
+      if (gistId.isNotEmpty && gistToken.isNotEmpty) {
         Timer(const Duration(seconds: 15), () {
           if (gistId.isNotEmpty && gistToken.isNotEmpty) {
-            unawaited(syncToGist(force: true));
+            unawaited(syncToGist(force: seededDefaultSync));
           }
         });
       }
     } catch (_) {}
+  }
+
+  /// Triggers a debounced, rate-limited background sync when new traffic
+  /// arrives or when the app resumes / VPN state changes, so syncing does not
+  /// depend on staying alive in the background for a full 30-minute timer.
+  void scheduleAutoSync({
+    Duration delay = const Duration(seconds: 3),
+    Duration minInterval = const Duration(minutes: 3),
+  }) {
+    if (gistId.isEmpty || gistToken.isEmpty || isSyncing) return;
+    final last = lastSyncAt;
+    if (last != null && DateTime.now().difference(last) < minInterval) {
+      return;
+    }
+    _autoSyncDebounce?.cancel();
+    _autoSyncDebounce = Timer(delay, () {
+      if (gistId.isNotEmpty && gistToken.isNotEmpty && !isSyncing) {
+        unawaited(syncToGist(force: false));
+      }
+    });
   }
 
   Future<void> saveSyncSettings({
@@ -730,6 +751,7 @@ class TrafficMonitorService extends ChangeNotifier {
     }
     if (changed) {
       notifyListeners();
+      scheduleAutoSync();
     }
   }
 
@@ -778,6 +800,7 @@ class TrafficMonitorService extends ChangeNotifier {
     }
     if (changed) {
       notifyListeners();
+      scheduleAutoSync();
     }
   }
 
@@ -907,6 +930,12 @@ class TrafficMonitorService extends ChangeNotifier {
     try {
       final payload = buildSyncPayload();
       payload['lastUsageBatchId'] = _lastUsageBatchId;
+      if (_lastSyncedSignature != null) {
+        payload['lastSyncedSignature'] = _lastSyncedSignature;
+      }
+      if (lastSyncAt != null) {
+        payload['lastSyncAtMs'] = lastSyncAt!.millisecondsSinceEpoch;
+      }
       final tmp = File('$path.tmp');
       await tmp.writeAsString(jsonEncode(payload), flush: true);
       await tmp.rename(path);
@@ -922,6 +951,17 @@ class TrafficMonitorService extends ChangeNotifier {
       final raw = await file.readAsString();
       final doc = jsonDecode(raw) as Map<String, dynamic>;
       _lastUsageBatchId = (doc['lastUsageBatchId'] as num?)?.toInt() ?? 0;
+      final savedSig = doc['lastSyncedSignature'];
+      if (savedSig is String && savedSig.isNotEmpty) {
+        _lastSyncedSignature = savedSig;
+      }
+      final savedSyncMs = (doc['lastSyncAtMs'] as num?)?.toInt();
+      if (savedSyncMs != null && savedSyncMs > 0) {
+        final t = DateTime.fromMillisecondsSinceEpoch(savedSyncMs);
+        lastSyncAt = t;
+        lastSyncStatus =
+            '上次同步 (${t.month.toString().padLeft(2, '0')}-${t.day.toString().padLeft(2, '0')} ${t.hour.toString().padLeft(2, '0')}:${t.minute.toString().padLeft(2, '0')})';
+      }
       final dList = doc['daily'] as List<dynamic>? ?? const [];
       for (final item in dList) {
         if (item is Map<String, dynamic>) {
@@ -962,10 +1002,18 @@ class TrafficMonitorService extends ChangeNotifier {
 
     final payload = buildSyncPayload();
     final at = payload['allTime'] as Map<String, dynamic>?;
+    final totalBytes = at == null
+        ? 0
+        : ((at['pu'] as num?)?.toInt() ?? 0) +
+              ((at['pd'] as num?)?.toInt() ?? 0) +
+              ((at['du'] as num?)?.toInt() ?? 0) +
+              ((at['dd'] as num?)?.toInt() ?? 0);
     final sig = at == null
         ? ''
         : '${at['pu']}|${at['pd']}|${at['du']}|${at['dd']}|${_daily.length}';
-    if (!force && sig.isNotEmpty && sig == _lastSyncedSignature) {
+    if (!force &&
+        (totalBytes == 0 ||
+            (sig.isNotEmpty && sig == _lastSyncedSignature))) {
       return true;
     }
 
@@ -1012,6 +1060,7 @@ class TrafficMonitorService extends ChangeNotifier {
       lastSyncStatus =
           '同步成功 (${t.hour.toString().padLeft(2, '0')}:${t.minute.toString().padLeft(2, '0')}:${t.second.toString().padLeft(2, '0')})';
       isSyncing = false;
+      unawaited(_saveToDisk());
       notifyListeners();
       return true;
     } catch (e) {
@@ -1219,5 +1268,6 @@ class TrafficMonitorService extends ChangeNotifier {
   void disposeTimers() {
     _saveTimer?.cancel();
     _syncTimer?.cancel();
+    _autoSyncDebounce?.cancel();
   }
 }
