@@ -22,9 +22,12 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          token: ${{ secrets.SYNC_PAT || github.token }}
 
       - name: Detect Conflicts and Merge Upstream
         id: merge
+        env:
+          HAS_SYNC_PAT: ${{ secrets.SYNC_PAT != '' }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
@@ -54,8 +57,48 @@ jobs:
           MERGE_TREE_EXIT=$?
           set -e
 
+          CAN_MERGE=false
           if [ "$MERGE_TREE_EXIT" -eq 0 ]; then
-            git merge --no-edit upstream/main
+            CAN_MERGE=true
+          elif [ "$HAS_SYNC_PAT" != "true" ]; then
+            PRECHECK_CONFLICTS="$(printf '%s\n' "$MERGE_TREE_OUT" | awk 'NR==1{next} /^$/{exit} {print}')"
+            NON_WF_CONFLICTS="$(printf '%s\n' "$PRECHECK_CONFLICTS" | grep -vE '^\.github/workflows/' || true)"
+            if [ -n "$PRECHECK_CONFLICTS" ] && [ -z "$NON_WF_CONFLICTS" ]; then
+              CAN_MERGE=true
+            fi
+          fi
+
+          if [ "$CAN_MERGE" = "true" ]; then
+            SKIPPED_WORKFLOWS=""
+            if [ "$HAS_SYNC_PAT" = "true" ]; then
+              git merge --no-edit upstream/main
+            else
+              set +e
+              git merge --no-commit --no-ff upstream/main
+              MERGE_EXIT=$?
+              set -e
+
+              if [ "$MERGE_EXIT" -ne 0 ]; then
+                NON_WF_UNMERGED="$(git diff --name-only --diff-filter=U -- . ':!.github/workflows' || true)"
+                if [ -n "$NON_WF_UNMERGED" ]; then
+                  git merge --abort || true
+                  echo "::error::Unexpected merge conflict outside .github/workflows/: ${NON_WF_UNMERGED}"
+                  exit 1
+                fi
+              fi
+
+              WORKFLOW_CHANGES="$(git status --porcelain -- .github/workflows || true)"
+              if [ -n "$WORKFLOW_CHANGES" ]; then
+                SKIPPED_WORKFLOWS="$(printf '%s\n' "$WORKFLOW_CHANGES" | cut -c4- | paste -sd ', ' -)"
+                git rm -rf --force --quiet --ignore-unmatch .github/workflows
+                git clean -fd -- .github/workflows
+                git checkout HEAD -- .github/workflows
+                echo "Kept fork .github/workflows/ (default GITHUB_TOKEN cannot push workflow changes): ${SKIPPED_WORKFLOWS}"
+              fi
+
+              git commit --no-edit
+            fi
+
             git push origin main
             echo "Merged ${AHEAD_COUNT} upstream commit(s) cleanly and pushed."
             echo "updated=true" >> "$GITHUB_OUTPUT"
@@ -63,6 +106,9 @@ jobs:
             {
               echo "### Upstream Sync Succeeded"
               echo "- Merged **${AHEAD_COUNT}** commit(s) from \`chen08209/FlClash@main\` up to \`${UPSTREAM_SHORT}\`."
+              if [ -n "$SKIPPED_WORKFLOWS" ]; then
+                echo "- Kept local \`.github/workflows/\` (skipped upstream workflow updates: \`${SKIPPED_WORKFLOWS}\`; add a \`SYNC_PAT\` secret with \`workflow\` scope if you want to sync workflow files too)."
+              fi
             } >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
