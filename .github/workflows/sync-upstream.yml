@@ -121,6 +121,8 @@ jobs:
           cat > /tmp/upstream-conflict-report.md <<EOF
           检测到上游 \`chen08209/FlClash@main\`（最新 \`${UPSTREAM_SHORT}\`，领先 ${AHEAD_COUNT} 个提交）与当前分支存在合并冲突，自动同步已暂停。
 
+          这是一项等待人工解决的合并冲突；工作流会保留成功状态并通过本 issue 跟踪，只有同步脚本自身出错才会标红。
+
           ### 冲突文件
           \`\`\`text
           ${CONFLICT_FILES}
@@ -196,10 +198,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh workflow run custom-android-apk.yml --repo "$GITHUB_REPOSITORY"
 
-      - name: Fail Workflow on Conflict
-        if: always() && steps.merge.outputs.conflict == 'true'
+      - name: Flag Conflict for Manual Resolution
+        if: success() && steps.merge.outputs.conflict == 'true'
         env:
           CONFLICT_FILES: ${{ steps.merge.outputs.conflict_files }}
-        run: |
-          echo "::error::自动合并 chen08209/FlClash 发生代码冲突，冲突文件：${CONFLICT_FILES}"
-          exit 1
+        run: echo "::warning title=Upstream sync awaiting resolution::上游合并冲突已登记到 upstream-conflict issue（${CONFLICT_FILES}）。本次未修改 main；待冲突解决后，下一次同步会继续。"
