@@ -187,7 +187,7 @@ class _TrafficMonitorItem extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return ListItem.open(
-      leading: const GlyphIcon(AppGlyphs.dataUsage),
+      leading: const GlyphIcon(AppGlyphs.layers),
       title: const Text('流量统计'),
       widget: const TrafficMonitorView(),
     );
